@@ -39,15 +39,16 @@ bool HuaweiPlatform::initialize() {
   m_activity = env->NewGlobalRef(activity);
   env->DeleteLocalRef(activity);
   if (m_activity == nullptr) {
-    nx::logw(log_store_app_gallery, "failed to hold a global ref on the activity");
+    nx::logw(log_store_app_gallery,
+             "failed to hold a global ref on the activity");
     return false;
   }
 
   const jclass shim = find_iap_shim_class(env);
   if (shim == nullptr) {
     nx::logw(log_store_app_gallery,
-              "NxHuaweiIap.class not found - was the module enabled when "
-              "the APK was built?");
+             "NxHuaweiIap.class not found - was the module enabled when "
+             "the APK was built?");
     return false;
   }
   const jmethodID connect = nx::android::static_method(
@@ -57,7 +58,10 @@ bool HuaweiPlatform::initialize() {
     return false;
   }
 
-  s_instance = this;
+  {
+    const nx::scoped_lock<nx::mutex> held(s_lock);
+    s_instance = this;
+  }
   env->CallStaticVoidMethod(shim, connect, m_activity);
   if (env->ExceptionCheck())
     env->ExceptionClear();
@@ -85,29 +89,31 @@ void HuaweiPlatform::shutdown() {
     m_activity = nullptr;
     m_vm = nullptr;
     m_ready = false;
+    const nx::scoped_lock<nx::mutex> held(s_lock);
     if (s_instance == this)
       s_instance = nullptr;
   });
 }
 
-void HuaweiPlatform::on_env_ready(const jboolean ready) {
-  m_ready = ready == JNI_TRUE;
-  if (m_ready)
+void HuaweiPlatform::dispatch_env_ready(const jboolean ready) {
+  const bool env_ready = ready == JNI_TRUE;
+  {
+    const nx::scoped_lock<nx::mutex> held(s_lock);
+    if (s_instance == nullptr)
+      return;
+    s_instance->m_ready = env_ready;
+  }
+  if (env_ready)
     nx::logi(log_store_app_gallery, "HUAWEI IAP environment ready");
   else
     nx::logi(log_store_app_gallery,
-              "HUAWEI IAP environment not ready - staying idle");
+             "HUAWEI IAP environment not ready - staying idle");
 }
 
-void HuaweiPlatform::dispatch_env_ready(const jboolean ready) {
-  if (s_instance != nullptr)
-    s_instance->on_env_ready(ready);
-}
-
-}
+} // namespace nxm::store_app_gallery
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nx2d_runtime_NxHuaweiIap_nativeOnEnvReady(JNIEnv *, jclass,
-                                                    const jboolean ready) {
+                                                   const jboolean ready) {
   nxm::store_app_gallery::HuaweiPlatform::dispatch_env_ready(ready);
 }

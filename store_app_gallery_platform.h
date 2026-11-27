@@ -2,7 +2,9 @@
 
 #include "core/foundation/core/foundation.h"
 #include "core/foundation/strings/utf8_string.h"
+#include "core/foundation/threading/sync.h"
 
+#include <atomic>
 #include <jni.h>
 
 namespace nx {
@@ -73,14 +75,14 @@ public:
   static void dispatch_env_ready(jboolean ready);
 
 private:
-  void on_env_ready(jboolean ready);
-
   JavaVM *m_vm = nullptr;
   nx::thread_pool *m_threads = nullptr;
   jobject m_activity = nullptr;
-  bool m_ready = false;
+  std::atomic<bool> m_ready{false};
 
+  /// Guards s_instance against the Java thread's dispatch.
+  static inline nx::mutex s_lock;
   static HuaweiPlatform *s_instance;
 };
 
-}
+} // namespace nxm::store_app_gallery

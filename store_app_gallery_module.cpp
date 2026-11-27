@@ -13,6 +13,7 @@
 namespace nxm::store_app_gallery {
 namespace {
 
+constexpr nx::string_view PUMP_SYSTEM = "store_app_gallery.pump";
 const nx::log::Category log_store_app_gallery =
     nx::log::category("store_app_gallery");
 
@@ -42,26 +43,38 @@ public:
     nxe::ServiceRegistrar registrar = ctx.service_registrar();
     store::StoreCore &core = m_core;
     store::StoreIap &iap = m_iap;
-    return registrar.provide(store::kCoreService, PROVIDED_SERVICES[0].version, core) &&
-           registrar.provide(store::kIapService, PROVIDED_SERVICES[1].version, iap);
+    return registrar.provide(store::kCoreService, PROVIDED_SERVICES[0].version,
+                             core) &&
+           registrar.provide(store::kIapService, PROVIDED_SERVICES[1].version,
+                             iap);
   }
 
   bool on_attach(nxe::ModuleContext &ctx) override {
     m_platform.set_threads(&ctx.threads());
-    // No pump system registered here, unlike the desktop backends - every
-    // HMS IAP call resolves through the Java shim's own callbacks,
-    // dispatched by the Android runtime itself (see
-    // store_app_gallery_platform.h), not from anything this module needs to
-    // poll each frame. There's also no per-project runtime config file: IAP
-    // Kit takes no developer-supplied credentials at runtime beyond
+    // The shim's callbacks arrive on a Java thread; the pump publishes what
+    // they handed over. Undeclared, it runs alone, between the frame's other
+    // readers. There's no per-project runtime config file: IAP Kit takes no
+    // developer-supplied credentials at runtime beyond
     // agconnect-services.json, a build-time artifact consumed entirely by
     // the AGConnect Gradle plugin before this module's C++ ever runs.
+    if (!ctx.schedule().try_define(
+            PUMP_SYSTEM, nxe::sys::SystemFn([this](const nxe::sys::Context &) {
+              m_core.pump();
+              m_iap.pump();
+            }))) {
+      nx::logw(log_store_app_gallery,
+               "system '{}' is already owned by another module", PUMP_SYSTEM);
+      return false;
+    }
+    ctx.schedule().add(nxe::sys::Stage::Update, PUMP_SYSTEM);
     bool connected = false;
     ctx.threads().run_on_main([&] { connected = m_platform.initialize(); });
     if (connected)
-      nx::logi(log_store_app_gallery, "attached, checking HUAWEI IAP environment");
+      nx::logi(log_store_app_gallery,
+               "attached, checking HUAWEI IAP environment");
     else
-      nx::logi(log_store_app_gallery, "no Android activity available; staying idle");
+      nx::logi(log_store_app_gallery,
+               "no Android activity available; staying idle");
     return true;
   }
 
@@ -76,4 +89,5 @@ private:
 } // namespace
 } // namespace nxm::store_app_gallery
 
-NX_DECLARE_MODULE(store_app_gallery, nxm::store_app_gallery::StoreAppGalleryModule)
+NX_DECLARE_MODULE(store_app_gallery,
+                  nxm::store_app_gallery::StoreAppGalleryModule)

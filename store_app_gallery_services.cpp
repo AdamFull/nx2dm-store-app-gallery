@@ -23,7 +23,8 @@ void call_shim_static_void(JNIEnv *const env, const char *const name,
   const jclass shim = find_iap_shim_class(env);
   if (shim == nullptr)
     return;
-  const jmethodID method = nx::android::static_method(env, shim, name, signature);
+  const jmethodID method =
+      nx::android::static_method(env, shim, name, signature);
   if (method != nullptr) {
     env->CallStaticVoidMethodA(shim, method, args);
     if (env->ExceptionCheck())
@@ -38,11 +39,14 @@ void call_shim_static_void(JNIEnv *const env, const char *const name,
 
 HuaweiCore *HuaweiCore::s_instance = nullptr;
 
-HuaweiCore::HuaweiCore(HuaweiPlatform &platform) noexcept : m_platform(platform) {
+HuaweiCore::HuaweiCore(HuaweiPlatform &platform) noexcept
+    : m_platform(platform) {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   s_instance = this;
 }
 
 HuaweiCore::~HuaweiCore() {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   if (s_instance == this)
     s_instance = nullptr;
 }
@@ -71,20 +75,23 @@ void HuaweiCore::refresh_ownership(const nx::string_view) {
                         });
 }
 
-void HuaweiCore::on_owned_purchases_queried(const jboolean success,
-                                            const jobjectArray product_ids) {
-  if (success != JNI_TRUE)
-    return;
-  const nx::android::JniScope env(m_platform.vm());
-  if (!env)
-    return;
-  m_owned_dlc_ids = nx::android::to_nx_string_vector(env.get(), product_ids);
+void HuaweiCore::pump() {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
+  if (m_queried.has_value()) {
+    m_owned_dlc_ids = std::move(*m_queried);
+    m_queried.reset();
+  }
 }
 
-void HuaweiCore::dispatch_owned_purchases_queried(const jboolean success,
-                                                  const jobjectArray product_ids) {
+void HuaweiCore::dispatch_owned_purchases_queried(
+    JNIEnv *const env, const jboolean success, const jobjectArray product_ids) {
+  if (success != JNI_TRUE)
+    return;
+  nx::vector<nx::string> owned =
+      nx::android::to_nx_string_vector(env, product_ids);
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   if (s_instance != nullptr)
-    s_instance->on_owned_purchases_queried(success, product_ids);
+    s_instance->m_queried = std::move(owned);
 }
 
 // -- HuaweiIap --------------------------------------------------------------
@@ -92,10 +99,12 @@ void HuaweiCore::dispatch_owned_purchases_queried(const jboolean success,
 HuaweiIap *HuaweiIap::s_instance = nullptr;
 
 HuaweiIap::HuaweiIap(HuaweiPlatform &platform) noexcept : m_platform(platform) {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   s_instance = this;
 }
 
 HuaweiIap::~HuaweiIap() {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   if (s_instance == this)
     s_instance = nullptr;
 }
@@ -103,7 +112,7 @@ HuaweiIap::~HuaweiIap() {
 bool HuaweiIap::purchase(const nx::string_view product_id) {
   if (!m_platform.ready())
     return false;
-  return nx::android::run_java(
+  const bool launched = nx::android::run_java(
       m_platform.threads(), m_platform.vm(),
       [&](const nx::android::JniScope &env) -> bool {
         if (!env)
@@ -112,9 +121,11 @@ bool HuaweiIap::purchase(const nx::string_view product_id) {
         if (id == nullptr)
           return false;
 
-        m_purchase_pending = true;
-        m_purchase_error = nx::string{};
-
+        {
+          // An earlier purchase's late result must not end this one.
+          const nx::scoped_lock<nx::mutex> held(s_lock);
+          m_finished.reset();
+        }
         jvalue args[2];
         args[0].l = m_platform.activity();
         args[1].l = id;
@@ -124,6 +135,11 @@ bool HuaweiIap::purchase(const nx::string_view product_id) {
         env->DeleteLocalRef(id);
         return true;
       });
+  if (launched) {
+    m_purchase_pending = true;
+    m_purchase_error = nx::string{};
+  }
+  return launched;
 }
 
 void HuaweiIap::refresh_products(const nx::vector<nx::string> &product_ids) {
@@ -146,18 +162,30 @@ void HuaweiIap::refresh_products(const nx::vector<nx::string> &product_ids) {
       });
 }
 
-void HuaweiIap::on_product_details_response(
-    const jboolean success, const jobjectArray product_ids,
+void HuaweiIap::pump() {
+  const nx::scoped_lock<nx::mutex> held(s_lock);
+  if (m_queried.has_value()) {
+    m_products = std::move(*m_queried);
+    m_queried.reset();
+  }
+  if (m_finished.has_value()) {
+    m_purchase_pending = false;
+    m_purchase_error = std::move(*m_finished);
+    m_finished.reset();
+  }
+}
+
+void HuaweiIap::dispatch_product_details_response(
+    JNIEnv *const env, const jboolean success, const jobjectArray product_ids,
     const jobjectArray titles, const jobjectArray formatted_prices) {
   if (success != JNI_TRUE)
     return;
-  const nx::android::JniScope env(m_platform.vm());
-  if (!env)
-    return;
-  const nx::vector<nx::string> ids = nx::android::to_nx_string_vector(env.get(), product_ids);
-  const nx::vector<nx::string> names = nx::android::to_nx_string_vector(env.get(), titles);
+  const nx::vector<nx::string> ids =
+      nx::android::to_nx_string_vector(env, product_ids);
+  const nx::vector<nx::string> names =
+      nx::android::to_nx_string_vector(env, titles);
   const nx::vector<nx::string> prices =
-      nx::android::to_nx_string_vector(env.get(), formatted_prices);
+      nx::android::to_nx_string_vector(env, formatted_prices);
 
   nx::vector<store::StoreProduct> products;
   products.reserve(ids.size());
@@ -168,55 +196,46 @@ void HuaweiIap::on_product_details_response(
     product.price_display = i < prices.size() ? prices[i] : nx::string{};
     products.push_back(std::move(product));
   }
-  m_products = std::move(products);
+  const nx::scoped_lock<nx::mutex> held(s_lock);
+  if (s_instance != nullptr)
+    s_instance->m_queried = std::move(products);
 }
 
-void HuaweiIap::on_purchase_result(const jint return_code, const jstring) {
-  m_purchase_pending = false;
+void HuaweiIap::dispatch_purchase_result(const jint return_code) {
   // OrderStatusCode.ORDER_STATE_SUCCESS == 0 (com.huawei.hms.iap.entity.
   // OrderStatusCode) - not worth pulling in a mirrored C++ enum just for
   // this one comparison, the same call store_google_play's Result-code
   // checks already make against a bare int.
-  if (return_code == 0)
-    m_purchase_error = nx::string{};
-  else
-    m_purchase_error = nx::format("HUAWEI IAP error {}", return_code);
-}
-
-void HuaweiIap::dispatch_product_details_response(
-    const jboolean success, const jobjectArray product_ids,
-    const jobjectArray titles, const jobjectArray formatted_prices) {
+  nx::string error = return_code == 0
+                         ? nx::string{}
+                         : nx::format("HUAWEI IAP error {}", return_code);
+  const nx::scoped_lock<nx::mutex> held(s_lock);
   if (s_instance != nullptr)
-    s_instance->on_product_details_response(success, product_ids, titles,
-                                            formatted_prices);
+    s_instance->m_finished = std::move(error);
 }
 
-void HuaweiIap::dispatch_purchase_result(const jint return_code,
-                                         const jstring product_id) {
-  if (s_instance != nullptr)
-    s_instance->on_purchase_result(return_code, product_id);
-}
-
-}
+} // namespace nxm::store_app_gallery
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nx2d_runtime_NxHuaweiIap_nativeOnOwnedPurchasesQueried(
-    JNIEnv *, jclass, const jboolean success, const jobjectArray product_ids) {
-  nxm::store_app_gallery::HuaweiCore::dispatch_owned_purchases_queried(success,
-                                                                       product_ids);
+    JNIEnv *const env, jclass, const jboolean success,
+    const jobjectArray product_ids) {
+  nxm::store_app_gallery::HuaweiCore::dispatch_owned_purchases_queried(
+      env, success, product_ids);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_nx2d_runtime_NxHuaweiIap_nativeOnProductDetailsResponse(
-    JNIEnv *, jclass, const jboolean success, const jobjectArray product_ids,
-    const jobjectArray titles, const jobjectArray formatted_prices) {
+    JNIEnv *const env, jclass, const jboolean success,
+    const jobjectArray product_ids, const jobjectArray titles,
+    const jobjectArray formatted_prices) {
   nxm::store_app_gallery::HuaweiIap::dispatch_product_details_response(
-      success, product_ids, titles, formatted_prices);
+      env, success, product_ids, titles, formatted_prices);
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_nx2d_runtime_NxHuaweiIap_nativeOnPurchaseResult(
-    JNIEnv *, jclass, const jint return_code, const jstring product_id) {
-  nxm::store_app_gallery::HuaweiIap::dispatch_purchase_result(return_code,
-                                                               product_id);
+Java_com_nx2d_runtime_NxHuaweiIap_nativeOnPurchaseResult(JNIEnv *, jclass,
+                                                         const jint return_code,
+                                                         const jstring) {
+  nxm::store_app_gallery::HuaweiIap::dispatch_purchase_result(return_code);
 }

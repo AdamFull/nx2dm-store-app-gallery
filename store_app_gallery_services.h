@@ -4,7 +4,11 @@
 
 #include "store/store_service.h"
 
+#include "core/foundation/threading/sync.h"
+
 #include <jni.h>
+
+#include <optional>
 
 namespace nxm::store_app_gallery {
 
@@ -44,15 +48,21 @@ public:
   /// any bulk-capable backend.
   void refresh_ownership(nx::string_view dlc_id = {}) override;
 
-  static void dispatch_owned_purchases_queried(jboolean success,
+  /// Publishes what the shim's callbacks handed over since the last call.
+  /// The module's pump system calls it, so the cache changes only between
+  /// the frame's reads.
+  void pump();
+
+  static void dispatch_owned_purchases_queried(JNIEnv *env, jboolean success,
                                                jobjectArray product_ids);
 
 private:
-  void on_owned_purchases_queried(jboolean success, jobjectArray product_ids);
-
   HuaweiPlatform &m_platform;
   nx::vector<nx::string> m_owned_dlc_ids;
+  std::optional<nx::vector<nx::string>> m_queried;
 
+  /// Guards s_instance and what the Java thread hands over.
+  static inline nx::mutex s_lock;
   static HuaweiCore *s_instance;
 };
 
@@ -65,7 +75,9 @@ public:
     return m_products;
   }
   bool purchase(nx::string_view product_id) override;
-  [[nodiscard]] bool purchase_pending() const override { return m_purchase_pending; }
+  [[nodiscard]] bool purchase_pending() const override {
+    return m_purchase_pending;
+  }
   [[nodiscard]] nx::string_view purchase_error() const override {
     return m_purchase_error.view();
   }
@@ -75,24 +87,27 @@ public:
   /// must know its own product ids up front.
   void refresh_products(const nx::vector<nx::string> &product_ids) override;
 
-  static void dispatch_product_details_response(jboolean success,
-                                                 jobjectArray product_ids,
-                                                 jobjectArray titles,
-                                                 jobjectArray formatted_prices);
-  static void dispatch_purchase_result(jint return_code, jstring product_id);
+  /// Publishes what the shim's callbacks handed over since the last call,
+  /// as HuaweiCore::pump() does.
+  void pump();
+
+  static void dispatch_product_details_response(JNIEnv *env, jboolean success,
+                                                jobjectArray product_ids,
+                                                jobjectArray titles,
+                                                jobjectArray formatted_prices);
+  static void dispatch_purchase_result(jint return_code);
 
 private:
-  void on_product_details_response(jboolean success, jobjectArray product_ids,
-                                   jobjectArray titles,
-                                   jobjectArray formatted_prices);
-  void on_purchase_result(jint return_code, jstring product_id);
-
   HuaweiPlatform &m_platform;
   nx::vector<store::StoreProduct> m_products;
   bool m_purchase_pending = false;
   nx::string m_purchase_error;
+  std::optional<nx::vector<store::StoreProduct>> m_queried;
+  /// The finished purchase's error, empty when it succeeded.
+  std::optional<nx::string> m_finished;
 
+  static inline nx::mutex s_lock;
   static HuaweiIap *s_instance;
 };
 
-}
+} // namespace nxm::store_app_gallery
